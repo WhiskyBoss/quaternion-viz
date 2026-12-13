@@ -1,0 +1,442 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>四元數視覺化 Quaternion Viz｜歐拉角、Slerp 與萬向節鎖</title>
+<meta name="description" content="用 3D 立方體與飛機即時看懂四元數、軸角、歐拉角、球面線性插值與萬向節鎖。">
+<style>
+:root{--bg:#10131f;--card:#1a1f33;--ink:#eef1ff;--mut:#9aa3c7;--acc:#ffd166;--acc2:#6ee7ff;--line:#2c3352}
+*{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,"Noto Sans TC",sans-serif;background:var(--bg);color:var(--ink);line-height:1.55}
+header{padding:20px 16px 4px;max-width:980px;margin:auto}h1{margin:0;font-size:1.65rem}.sub{color:var(--mut);margin:.35em 0}
+main{max-width:980px;margin:auto;padding:12px 16px 28px;display:grid;gap:14px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px}
+canvas{width:100%;height:auto;display:block;background:#0b0e1a;border-radius:10px;touch-action:none}
+.grid{display:grid;grid-template-columns:1fr;gap:8px 18px}@media(min-width:640px){.grid{grid-template-columns:1fr 1fr}}
+label{display:block;font-size:.92rem;color:var(--mut)}label b{color:var(--ink);float:right;font-variant-numeric:tabular-nums}
+input[type=range]{width:100%;accent-color:var(--acc);min-height:32px}
+button{background:#12172a;color:var(--ink);border:1px solid var(--line);border-radius:9px;padding:9px 12px;font-size:.95rem;min-height:42px;cursor:pointer}
+button.on{background:var(--acc);color:#221a05;border-color:var(--acc);font-weight:700}
+.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.mono{font-family:ui-monospace,Menlo,Consolas,monospace;font-variant-numeric:tabular-nums;word-break:break-all}
+.big{font-size:1.12rem}.q span{display:inline-block;min-width:5.2em}
+table{border-collapse:collapse;font-variant-numeric:tabular-nums}td{border:1px solid var(--line);padding:4px 10px;text-align:right}
+.warn{border-left:4px solid #ff6b6b;background:#2a1420;padding:10px 12px;border-radius:0 10px 10px 0}
+.okbox{border-left:4px solid var(--acc2);background:#0f2233;padding:10px 12px;border-radius:0 10px 10px 0}
+footer{max-width:980px;margin:auto;padding:0 16px 34px;color:var(--mut);font-size:.85rem}
+h2{margin-top:0}code{color:var(--acc2)}
+</style>
+</head>
+<body>
+<header>
+<h1>🧭 四元數視覺化</h1>
+<p class="sub">同一個姿態，三種說法：歐拉角、軸–角、四元數。拖滑桿轉動飛機，看它們如何同步變化。</p>
+</header>
+<main>
+<section class="card">
+<canvas id="cv" width="920" height="520" aria-label="3D 姿態預覽"></canvas>
+<div class="row" style="margin-top:10px">
+<button data-model="plane" class="model on">✈️ 飛機</button>
+<button data-model="cube" class="model">🧊 立方體</button>
+<label style="display:flex;gap:6px;align-items:center;color:var(--mut)"><input type="checkbox" id="showAxes" checked style="width:20px;height:20px"> 世界座標軸</label>
+<label style="display:flex;gap:6px;align-items:center;color:var(--mut)"><input type="checkbox" id="showAxis" checked style="width:20px;height:20px"> 旋轉軸</label>
+<span class="sub">軸色：<span style="color:#ff6b6b">X 紅</span> · <span style="color:#51cf66">Y 綠</span> · <span style="color:#6ee7ff">Z 藍</span>（黃色粗線＝等效旋轉軸）</span>
+</div>
+</section>
+
+<section class="card">
+<h2>目前姿態讀數</h2>
+<p class="mono big q" id="qRead">q = (w, x, y, z)</p>
+<p class="mono" id="aaRead">軸–角：–</p>
+<p class="mono" id="euRead">歐拉角：–</p>
+<div class="row"><span class="sub">旋轉矩陣 R（作用於直行向量）：</span></div>
+<table id="matTable" class="mono" aria-label="旋轉矩陣"></table>
+</section>
+
+<section class="card">
+<h2>① 歐拉角（Yaw–Pitch–Roll，ZYX 內在旋轉）</h2>
+<div class="grid">
+<label>Yaw 偏航 ψ（繞 Z）<b id="vYaw"></b><input type="range" id="yaw" min="-180" max="180" step="1" value="25"></label>
+<label>Pitch 俯仰 θ（繞 Y）<b id="vPitch"></b><input type="range" id="pitch" min="-90" max="90" step="1" value="-12"></label>
+<label>Roll 滾轉 φ（繞 X）<b id="vRoll"></b><input type="range" id="roll" min="-180" max="180" step="1" value="18"></label>
+</div>
+<div class="row" style="margin-top:8px">
+<button id="gimbalBtn">🔒 萬向節鎖示範（Pitch = 90°）</button>
+<button id="identityBtn">↺ 回到單位姿態</button>
+</div>
+<p id="gimbalMsg" class="okbox">試試萬向節鎖：當 Pitch = ±90°，Yaw 與 Roll 的旋轉軸重合，只剩「和」有意義——兩個自由度塌成一個。四元數沒有這個問題。</p>
+</section>
+
+<section class="card">
+<h2>② 軸–角（Axis–Angle）</h2>
+<p class="sub">任選一條軸、轉一個角度：<code>q = (cos θ/2, sin θ/2 · axis)</code>。調整後會即時換算回歐拉角滑桿。</p>
+<div class="grid">
+<label>軸 X 分量<b id="vAx"></b><input type="range" id="ax" min="-100" max="100" step="1" value="30"></label>
+<label>軸 Y 分量<b id="vAy"></b><input type="range" id="ay" min="-100" max="100" step="1" value="80"></label>
+<label>軸 Z 分量<b id="vAz"></b><input type="range" id="az" min="-100" max="100" step="1" value="45"></label>
+<label>旋轉角 θ<b id="vTheta"></b><input type="range" id="theta" min="0" max="360" step="1" value="70"></label>
+</div>
+<div class="row"><button id="applyAxis">套用軸–角姿態</button></div>
+</section>
+
+<section class="card">
+<h2>③ Slerp 球面線性插值</h2>
+<p class="sub">把目前姿態存成 A 或 B，再用 t 在兩者之間沿「最短弧」等角速度平滑轉動——動畫與相機控制的標準做法。</p>
+<div class="row">
+<button id="setA">📌 存為 A</button><button id="setB">📌 存為 B</button>
+<button id="playSlerp">▶ 播放 A → B</button>
+</div>
+<p class="mono" id="abRead">A = –<br>B = –</p>
+<label>Slerp 參數 t<b id="vT"></b><input type="range" id="slerpT" min="0" max="1000" step="1" value="0"></label>
+</section>
+
+<section class="card">
+<h2>④ 兩個旋轉相乘</h2>
+<p class="sub">四元數乘法就是旋轉合成：<code>q = q₂ ⊗ q₁</code> 表示「先轉 q₁、再轉 q₂」。設定第二個旋轉（繞單一軸），按合成套用到目前姿態——順序不同，結果不同！</p>
+<div class="grid">
+<label>第二旋轉的軸
+<select id="mulAxis" style="width:100%;background:#12172a;color:var(--ink);border:1px solid var(--line);border-radius:9px;padding:9px;min-height:42px">
+<option value="x">X 軸（Roll）</option><option value="y">Y 軸（Pitch）</option><option value="z" selected>Z 軸（Yaw）</option>
+</select></label>
+<label>第二旋轉角度<b id="vMulAng"></b><input type="range" id="mulAng" min="-180" max="180" step="1" value="45"></label>
+</div>
+<div class="row" style="margin-top:8px">
+<button id="applyMul">合成 q₂ ⊗ q（先目前、後 q₂）</button>
+<button id="applyMulRev">合成 q ⊗ q₂（先 q₂、後目前）</button>
+</div>
+<p class="mono" id="mulRead">尚未合成。</p>
+</section>
+
+<section class="card">
+<h2>為什麼工程師愛四元數？</h2>
+<ul>
+<li><b>無萬向節鎖</b>：4 個數、1 個單位長度約束，任何姿態都平滑。</li>
+<li><b>插值漂亮</b>：Slerp 沿大圓弧等角速度轉動；歐拉角逐分量插值會走怪路。</li>
+<li><b>合成便宜</b>：一次四元數乘法 16 次乘法，比 3×3 矩陣乘法（27 次）省。</li>
+<li><b>雙重覆蓋</b>：q 與 −q 代表同一個姿態（轉 360° 後 q 變號，要轉 720° 才回到原值）。</li>
+</ul>
+</section>
+</main>
+<footer>
+<p>免責聲明：本頁為教育用途的互動示範，座標慣例為 ZYX 內在歐拉角（Yaw–Pitch–Roll）；不同領域（航太、圖學、機器人）慣例可能不同，實際應用請查閱所用函式庫文件。所有計算皆在本機瀏覽器完成，不蒐集任何資料。</p>
+</footer>
+<script>
+(function(){
+"use strict";
+/* ---------- 四元數核心（可測試）q = {w,x,y,z} ---------- */
+function qIdentity(){return{w:1,x:0,y:0,z:0};}
+function qNormalize(q){
+  var n=Math.hypot(q.w,q.x,q.y,q.z);
+  if(n<1e-12)return qIdentity();
+  return{w:q.w/n,x:q.x/n,y:q.y/n,z:q.z/n};
+}
+function qConj(q){return{w:q.w,x:-q.x,y:-q.y,z:-q.z};}
+function qNeg(q){return{w:-q.w,x:-q.x,y:-q.y,z:-q.z};}
+function qDot(a,b){return a.w*b.w+a.x*b.x+a.y*b.y+a.z*b.z;}
+// Hamilton 乘法：qMul(a,b) = 先套用 b、再套用 a（與矩陣 R_a·R_b 一致）
+function qMul(a,b){
+  return{
+    w:a.w*b.w-a.x*b.x-a.y*b.y-a.z*b.z,
+    x:a.w*b.x+a.x*b.w+a.y*b.z-a.z*b.y,
+    y:a.w*b.y-a.x*b.z+a.y*b.w+a.z*b.x,
+    z:a.w*b.z+a.x*b.y-a.y*b.x+a.z*b.w
+  };
+}
+function qFromAxisAngle(axis,angleRad){
+  var n=Math.hypot(axis[0],axis[1],axis[2]);
+  if(n<1e-12)return qIdentity();
+  var s=Math.sin(angleRad/2)/n;
+  return{w:Math.cos(angleRad/2),x:axis[0]*s,y:axis[1]*s,z:axis[2]*s};
+}
+function qToAxisAngle(q){
+  q=qNormalize(q);
+  if(q.w<0)q=qNeg(q); // 取短弧表示，角度 ∈ [0,π]
+  var angle=2*Math.acos(Math.max(-1,Math.min(1,q.w)));
+  var s=Math.sqrt(Math.max(0,1-q.w*q.w));
+  if(s<1e-9)return{axis:[1,0,0],angle:0};
+  return{axis:[q.x/s,q.y/s,q.z/s],angle:angle};
+}
+// 旋轉向量 v：q ⊗ (0,v) ⊗ q*
+function qRotateVec(q,v){
+  var p={w:0,x:v[0],y:v[1],z:v[2]};
+  var r=qMul(qMul(q,p),qConj(qNormalize(q)));
+  return[r.x,r.y,r.z];
+}
+function qToMatrix(q){
+  q=qNormalize(q);
+  var w=q.w,x=q.x,y=q.y,z=q.z;
+  return[
+    [1-2*(y*y+z*z),2*(x*y-z*w),2*(x*z+y*w)],
+    [2*(x*y+z*w),1-2*(x*x+z*z),2*(y*z-x*w)],
+    [2*(x*z-y*w),2*(y*z+x*w),1-2*(x*x+y*y)]
+  ];
+}
+// 歐拉角（弧度）ZYX 內在：q = qz(yaw) ⊗ qy(pitch) ⊗ qx(roll)
+function qFromEuler(yaw,pitch,roll){
+  var qz=qFromAxisAngle([0,0,1],yaw);
+  var qy=qFromAxisAngle([0,1,0],pitch);
+  var qx=qFromAxisAngle([1,0,0],roll);
+  return qMul(qz,qMul(qy,qx));
+}
+function eulerFromQ(q){
+  var R=qToMatrix(q);
+  var pitch=Math.asin(Math.max(-1,Math.min(1,-R[2][0])));
+  var yaw,roll;
+  if(Math.abs(Math.cos(pitch))>1e-6){
+    yaw=Math.atan2(R[1][0],R[0][0]);
+    roll=Math.atan2(R[2][1],R[2][2]);
+  }else{ // 萬向節鎖：roll 任意取 0，yaw 吸收總和
+    roll=0;
+    yaw=Math.atan2(-R[0][1],R[1][1]);
+  }
+  return{yaw:yaw,pitch:pitch,roll:roll,gimbal:Math.abs(Math.cos(pitch))<=1e-6};
+}
+// 球面線性插值（最短弧）
+function slerp(a,b,t){
+  a=qNormalize(a);b=qNormalize(b);
+  var d=qDot(a,b);
+  if(d<0){b=qNeg(b);d=-d;}
+  if(d>0.9995){ // 幾乎同向：線性插值後正規化
+    return qNormalize({w:a.w+(b.w-a.w)*t,x:a.x+(b.x-a.x)*t,y:a.y+(b.y-a.y)*t,z:a.z+(b.z-a.z)*t});
+  }
+  var theta=Math.acos(Math.max(-1,Math.min(1,d)));
+  var s=Math.sin(theta);
+  var wa=Math.sin((1-t)*theta)/s,wb=Math.sin(t*theta)/s;
+  return{w:wa*a.w+wb*b.w,x:wa*a.x+wb*b.x,y:wa*a.y+wb*b.y,z:wa*a.z+wb*b.z};
+}
+function qAngleBetween(a,b){
+  var d=Math.abs(qDot(qNormalize(a),qNormalize(b)));
+  return 2*Math.acos(Math.max(-1,Math.min(1,d)));
+}
+var DEG=Math.PI/180;
+function fmt(n){return (n>=0?" ":"")+n.toFixed(4);}
+function qStr(q){return "("+fmt(q.w)+","+fmt(q.x)+","+fmt(q.y)+","+fmt(q.z)+" )";}
+
+/* ---------- 3D 模型（軟體渲染） ---------- */
+// 立方體：8 頂點、6 面
+var CUBE_V=[[-1,-1,-1],[1,-1,-1],[1,1,-1],[-1,1,-1],[-1,-1,1],[1,-1,1],[1,1,1],[-1,1,1]];
+var CUBE_F=[
+  {idx:[4,5,6,7],color:[255,107,107],label:"+Z"},
+  {idx:[1,0,3,2],color:[120,90,200],label:"−Z"},
+  {idx:[5,1,2,6],color:[81,207,102],label:"+X"},
+  {idx:[0,4,7,3],color:[60,140,90],label:"−X"},
+  {idx:[7,6,2,3],color:[110,231,255],label:"+Y"},
+  {idx:[0,1,5,4],color:[70,110,200],label:"−Y"}
+];
+// 飛機：機身（X 前）、主翼（Y 展）、尾翼、垂直尾翼；以多邊形面表示
+var PLANE_F=[
+  // 主翼上/下
+  {pts:[[0.25,-2.1,0],[0.75,-0.18,0],[0.75,0.18,0],[0.25,2.1,0],[-0.25,2.1,0],[-0.45,0.18,0],[-0.45,-0.18,0],[-0.25,-2.1,0]],color:[110,180,255]},
+  // 水平尾翼
+  {pts:[[-1.55,-0.85,0.08],[-1.25,-0.12,0.08],[-1.25,0.12,0.08],[-1.55,0.85,0.08],[-1.85,0.85,0.08],[-1.8,0.12,0.08],[-1.8,-0.12,0.08],[-1.85,-0.85,0.08]],color:[90,150,230]},
+  // 垂直尾翼
+  {pts:[[-1.25,0,0.1],[-1.6,0,0.85],[-1.9,0,0.85],[-1.85,0,0.1]],color:[255,150,90]},
+  // 機身側面（左右）
+  {pts:[[1.9,0,0],[1.2,0.22,0.14],[-0.4,0.24,0.16],[-1.7,0.12,0.1],[-1.9,0,0.05],[-1.7,-0.12,0.1],[-0.4,-0.24,0.16],[1.2,-0.22,0.14]],color:[235,240,250]},
+  {pts:[[1.9,0,0],[1.2,0.2,-0.16],[-0.4,0.22,-0.18],[-1.7,0.1,-0.08],[-1.9,0,0.05],[-1.7,-0.1,-0.08],[-0.4,-0.22,-0.18],[1.2,-0.2,-0.16]],color:[180,195,220]},
+  // 座艙
+  {pts:[[1.05,0,0.28],[0.55,0.14,0.18],[0.2,0,0.3],[0.55,-0.14,0.18]],color:[40,60,110]}
+];
+function modelFaces(name){
+  if(name==="cube")return CUBE_F.map(function(f){return{pts:f.idx.map(function(i){return CUBE_V[i];}),color:f.color,label:f.label};});
+  return PLANE_F;
+}
+// 簡單透視投影：相機在 (0,-7,2.2) 看向原點（手刻 view basis）
+var CAM={pos:[4.6,-6.4,3.0]};
+function viewBasis(){
+  var f=norm3([-CAM.pos[0],-CAM.pos[1],-CAM.pos[2]]);
+  var r=norm3(cross3(f,[0,0,1]));
+  var u=cross3(r,f);
+  return{f:f,r:r,u:u};
+}
+function cross3(a,b){return[a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]];}
+function norm3(a){var n=Math.hypot(a[0],a[1],a[2])||1;return[a[0]/n,a[1]/n,a[2]/n];}
+function dot3(a,b){return a[0]*b[0]+a[1]*b[1]+a[2]*b[2];}
+function project(p,W,H){
+  var vb=viewBasis();
+  var d=[p[0]-CAM.pos[0],p[1]-CAM.pos[1],p[2]-CAM.pos[2]];
+  var z=dot3(d,vb.f),x=dot3(d,vb.r),y=dot3(d,vb.u);
+  var focal=H*1.15;
+  return[W/2+x*focal/Math.max(0.5,z),H/2-y*focal/Math.max(0.5,z),z];
+}
+
+/* ---------- UI 狀態 ---------- */
+function $(id){return document.getElementById(id);}
+var state={q:qFromEuler(25*DEG,-12*DEG,18*DEG),model:"plane",showAxes:true,showAxis:true,
+  A:null,B:null,slerpT:0,gimbal:false};
+state.A=qIdentity();
+state.B=qFromEuler(120*DEG,30*DEG,-60*DEG);
+var cv=$("cv"),ctx=cv&&cv.getContext?cv.getContext("2d"):null;
+function shade(color,k){
+  return "rgb("+color.map(function(c){return Math.max(0,Math.min(255,Math.round(c*k)));}).join(",")+")";
+}
+function draw(){
+  if(!ctx)return;
+  var W=cv.width,H=cv.height;
+  ctx.clearRect(0,0,W,H);
+  // 背景格線（地面 z=-1.6）
+  ctx.strokeStyle="rgba(110,130,190,.18)";ctx.lineWidth=1;
+  for(var g=-3;g<=3;g++){
+    line3([g,-3,-1.6],[g,3,-1.6]);line3([-3,g,-1.6],[3,g,-1.6]);
+  }
+  function line3(a,b){
+    var pa=project(a,W,H),pb=project(b,W,H);
+    ctx.beginPath();ctx.moveTo(pa[0],pa[1]);ctx.lineTo(pb[0],pb[1]);ctx.stroke();
+  }
+  // 世界軸
+  if(state.showAxes){
+    var axes=[[[2.6,0,0],"#ff6b6b","X"],[[0,2.6,0],"#51cf66","Y"],[[0,0,2.6],"#6ee7ff","Z"]];
+    axes.forEach(function(ax){
+      ctx.strokeStyle=ax[1];ctx.lineWidth=2;line3([0,0,0],ax[0]);
+      var p=project(ax[0],W,H);ctx.fillStyle=ax[1];ctx.font="bold 16px system-ui";ctx.fillText(ax[2],p[0]+4,p[1]-4);
+    });
+    ctx.lineWidth=1;
+  }
+  // 模型面（畫家演算法：遠到近）
+  var faces=modelFaces(state.model).map(function(f){
+    var pts=f.pts.map(function(p){return qRotateVec(state.q,p);});
+    var depth=pts.reduce(function(s,p){return s+project(p,W,H)[2];},0)/pts.length;
+    // 面法向量（世界）與光照
+    var n=norm3(cross3(
+      [pts[1][0]-pts[0][0],pts[1][1]-pts[0][1],pts[1][2]-pts[0][2]],
+      [pts[2][0]-pts[0][0],pts[2][1]-pts[0][1],pts[2][2]-pts[0][2]]));
+    var light=norm3([0.4,-0.6,0.8]);
+    var k=0.45+0.55*Math.abs(dot3(n,light));
+    return{pts:pts,depth:depth,color:f.color,k:k,label:f.label};
+  });
+  faces.sort(function(a,b){return b.depth-a.depth;});
+  faces.forEach(function(f){
+    ctx.beginPath();
+    f.pts.forEach(function(p,i){var s=project(p,W,H);i?ctx.lineTo(s[0],s[1]):ctx.moveTo(s[0],s[1]);});
+    ctx.closePath();
+    ctx.fillStyle=shade(f.color,f.k);ctx.globalAlpha=0.94;ctx.fill();ctx.globalAlpha=1;
+    ctx.strokeStyle="rgba(8,10,20,.55)";ctx.stroke();
+    if(f.label){
+      var c=[0,0,0];f.pts.forEach(function(p){c[0]+=p[0]/f.pts.length;c[1]+=p[1]/f.pts.length;c[2]+=p[2]/f.pts.length;});
+      var s=project(c,W,H);ctx.fillStyle="rgba(10,12,24,.85)";ctx.font="bold 15px system-ui";
+      ctx.textAlign="center";ctx.fillText(f.label,s[0],s[1]+5);ctx.textAlign="left";
+    }
+  });
+  // 等效旋轉軸
+  if(state.showAxis){
+    var aa=qToAxisAngle(state.q);
+    if(aa.angle>0.01){
+      ctx.strokeStyle="#ffd166";ctx.lineWidth=3.5;
+      line3(aa.axis.map(function(v){return -v*2.4;}),aa.axis.map(function(v){return v*2.4;}));
+      ctx.lineWidth=1;
+      var tip=project(aa.axis.map(function(v){return v*2.4;}),W,H);
+      ctx.fillStyle="#ffd166";ctx.font="bold 14px system-ui";
+      ctx.fillText("軸 θ="+(aa.angle/DEG).toFixed(0)+"°",tip[0]+6,tip[1]);
+    }
+  }
+}
+function syncReadouts(){
+  var q=state.q,e=eulerFromQ(q),aa=qToAxisAngle(q);
+  $("qRead").textContent="q = "+qStr(q)+"   |q| = "+Math.hypot(q.w,q.x,q.y,q.z).toFixed(4);
+  $("aaRead").textContent="軸–角：axis = ("+aa.axis.map(function(v){return v.toFixed(3);}).join(", ")+")，θ = "+(aa.angle/DEG).toFixed(1)+"°";
+  $("euRead").textContent="歐拉角：Yaw "+(e.yaw/DEG).toFixed(1)+"°，Pitch "+(e.pitch/DEG).toFixed(1)+"°，Roll "+(e.roll/DEG).toFixed(1)+"°"+(e.gimbal?"　⚠️ 萬向節鎖！":"");
+  var R=qToMatrix(q);
+  $("matTable").innerHTML=R.map(function(row){
+    return "<tr>"+row.map(function(v){return "<td>"+v.toFixed(3)+"</td>";}).join("")+"</tr>";
+  }).join("");
+  $("abRead").innerHTML="A = "+qStr(state.A)+"<br>B = "+qStr(state.B)+
+    "<br>A→B 夾角 = "+(qAngleBetween(state.A,state.B)/DEG).toFixed(1)+"°";
+  // 同步歐拉滑桿（不觸發事件）
+  $("yaw").value=Math.round(e.yaw/DEG);$("pitch").value=Math.round(e.pitch/DEG);$("roll").value=Math.round(e.roll/DEG);
+  $("vYaw").textContent=Math.round(e.yaw/DEG)+"°";
+  $("vPitch").textContent=Math.round(e.pitch/DEG)+"°";
+  $("vRoll").textContent=Math.round(e.roll/DEG)+"°";
+  draw();
+}
+function setQ(q){state.q=qNormalize(q);syncReadouts();}
+// 歐拉滑桿
+["yaw","pitch","roll"].forEach(function(id){
+  $(id).addEventListener("input",function(){
+    setQ(qFromEuler(parseFloat($("yaw").value)*DEG,parseFloat($("pitch").value)*DEG,parseFloat($("roll").value)*DEG));
+  });
+});
+$("identityBtn").addEventListener("click",function(){state.gimbal=false;$("gimbalBtn").classList.remove("on");setQ(qIdentity());});
+$("gimbalBtn").addEventListener("click",function(){
+  state.gimbal=!state.gimbal;
+  $("gimbalBtn").classList.toggle("on",state.gimbal);
+  if(state.gimbal){
+    setQ(qFromEuler(30*DEG,90*DEG,20*DEG));
+    $("gimbalMsg").className="warn";
+    $("gimbalMsg").innerHTML="🔒 <b>已鎖定！</b>Pitch=90° 時，機頭朝天。現在拖 Yaw 或 Roll 滑桿：兩者效果幾乎一樣（都繞同一條世界軸轉），只剩 Yaw−Roll 的差有意義。讀數列的歐拉角也無法唯一還原（Roll 被迫歸零）。但上方四元數 q 依然平滑、唯一（至正負號）。再按一次解除。";
+  }else{
+    setQ(qFromEuler(25*DEG,-12*DEG,18*DEG));
+    $("gimbalMsg").className="okbox";
+    $("gimbalMsg").textContent="已解除。試試萬向節鎖：當 Pitch = ±90°，Yaw 與 Roll 的旋轉軸重合，只剩「和」有意義——兩個自由度塌成一個。四元數沒有這個問題。";
+  }
+});
+// 軸–角
+function axisLabels(){
+  $("vAx").textContent=($("ax").value/100).toFixed(2);
+  $("vAy").textContent=($("ay").value/100).toFixed(2);
+  $("vAz").textContent=($("az").value/100).toFixed(2);
+  $("vTheta").textContent=$("theta").value+"°";
+}
+["ax","ay","az","theta"].forEach(function(id){$(id).addEventListener("input",axisLabels);});
+axisLabels();
+$("applyAxis").addEventListener("click",function(){
+  setQ(qFromAxisAngle([$("ax").value/100,$("ay").value/100,$("az").value/100],parseFloat($("theta").value)*DEG));
+});
+// Slerp
+$("setA").addEventListener("click",function(){state.A=state.q;syncReadouts();});
+$("setB").addEventListener("click",function(){state.B=state.q;syncReadouts();});
+$("slerpT").addEventListener("input",function(){
+  state.slerpT=$("slerpT").value/1000;
+  $("vT").textContent=state.slerpT.toFixed(2);
+  setQ(slerp(state.A,state.B,state.slerpT));
+});
+$("vT").textContent="0.00";
+var playing=false;
+$("playSlerp").addEventListener("click",function(){
+  if(playing||!window.requestAnimationFrame)return;
+  playing=true;var t0=null;
+  function step(ts){
+    if(t0===null)t0=ts;
+    var t=Math.min(1,(ts-t0)/2200);
+    // ease-in-out
+    var e=t<0.5?2*t*t:1-Math.pow(-2*t+2,2)/2;
+    state.slerpT=e;$("slerpT").value=Math.round(e*1000);$("vT").textContent=e.toFixed(2);
+    setQ(slerp(state.A,state.B,e));
+    if(t<1)requestAnimationFrame(step);else playing=false;
+  }
+  requestAnimationFrame(step);
+});
+// 乘法
+function mulLabels(){$("vMulAng").textContent=$("mulAng").value+"°";}
+$("mulAng").addEventListener("input",mulLabels);mulLabels();
+function secondQ(){
+  var axis={x:[1,0,0],y:[0,1,0],z:[0,0,1]}[$("mulAxis").value];
+  return qFromAxisAngle(axis,parseFloat($("mulAng").value)*DEG);
+}
+$("applyMul").addEventListener("click",function(){
+  var q2=secondQ(),before=state.q;
+  setQ(qMul(q2,before));
+  $("mulRead").textContent="q₂="+qStr(q2)+"；q₂⊗q = "+qStr(state.q);
+});
+$("applyMulRev").addEventListener("click",function(){
+  var q2=secondQ(),before=state.q;
+  setQ(qMul(before,q2));
+  $("mulRead").textContent="q₂="+qStr(q2)+"；q⊗q₂ = "+qStr(state.q)+"（與另一順序比較看看！）";
+});
+// 模型切換
+Array.prototype.forEach.call(document.querySelectorAll(".model"),function(btn){
+  btn.addEventListener("click",function(){
+    document.querySelectorAll(".model").forEach(function(b){b.classList.remove("on");});
+    btn.classList.add("on");state.model=btn.getAttribute("data-model");draw();
+  });
+});
+$("showAxes").addEventListener("change",function(){state.showAxes=this.checked;draw();});
+$("showAxis").addEventListener("change",function(){state.showAxis=this.checked;draw();});
+syncReadouts();
+window.__app={qIdentity:qIdentity,qNormalize:qNormalize,qConj:qConj,qNeg:qNeg,qDot:qDot,qMul:qMul,
+  qFromAxisAngle:qFromAxisAngle,qToAxisAngle:qToAxisAngle,qRotateVec:qRotateVec,qToMatrix:qToMatrix,
+  qFromEuler:qFromEuler,eulerFromQ:eulerFromQ,slerp:slerp,qAngleBetween:qAngleBetween,
+  modelFaces:modelFaces,project:project,state:state,setQ:setQ,DEG:DEG};
+})();
+</script>
+</body>
+</html>
